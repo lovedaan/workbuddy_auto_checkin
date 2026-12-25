@@ -443,6 +443,16 @@ def main():
     }
 
     log("=== 1/2 签到 ===")
+    if os.environ.get("WB_INFO_ONLY"):
+        # 只查「还有多少积分 / 什么时候过期 / 登录态还剩几天」，不签到、不推送
+        credits = fetch_credits(headers, endpoint)
+        exp_at = token_expire_at(token)
+        log("  积分：%s" % ("剩余 %s 分，其中 %s 分将在 %s 到期" % (
+            credits["remaining"], credits["expire_credits"],
+            credits["expire_at"].strftime("%Y-%m-%d %H:%M")) if credits else "查询失败"))
+        log("  登录态：%s" % ("到 %s（剩 %d 天）" % (
+            exp_at.strftime("%Y-%m-%d"), max(0, (exp_at - datetime.now(CST)).days)) if exp_at else "无法解析"))
+        return 0
     checkin_ok, checkin = run_checkin(headers, endpoint)
     log("  结论：%s" % checkin["report"])
 
