@@ -16,8 +16,10 @@ import os
 import ssl
 import sys
 import time
+import base64
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
@@ -292,9 +294,68 @@ def run_buddy(headers, endpoint):
         return {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e), "notes": notes}
 
 
+# ---------------------------------------------------------------- 积分与登录态
+
+CST = timezone(timedelta(hours=8))
+
+
+def token_expire_at(token):
+    """从 JWT 的 exp 算登录态到期时间，仅用于展示，不参与鉴权。"""
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        exp = as_int(json.loads(base64.urlsafe_b64decode(part).decode("utf-8")).get("exp"))
+        if exp > 0:
+            return datetime.fromtimestamp(exp, CST)
+    except Exception:
+        pass
+    return None
+
+
+def fetch_credits(headers, endpoint):
+    """查询积分余额（客户端「用量」面板用的同一个接口 get-user-resource）。
+
+    每次签到发的是一批独立额度，各自有到期时间，所以只提示「最早到期的那批」。
+    失败返回 None，卡片里降级为「—」。
+    """
+    now = datetime.now(CST)
+    body = {
+        "PageNumber": 1,
+        "PageSize": 100,
+        "ProductCode": "p_tcaca",
+        "Status": [0, 3],
+        "PackageEndTimeRangeBegin": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "PackageEndTimeRangeEnd": (now + timedelta(days=101 * 365)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        code, resp = post(endpoint + "/v2/billing/meter/get-user-resource", headers, body)
+    except Exception as e:
+        log("  积分查询异常：%s: %s" % (type(e).__name__, e))
+        return None
+    if code != 200 or dig(resp, "code") != 0:
+        log("  积分查询失败：HTTP %s %s" % (code, json.dumps(masked(resp), ensure_ascii=False)))
+        return None
+    accounts = dig(resp, "data", "Response", "Data", "Accounts") or []
+    remaining = 0
+    packs = []
+    for acc in accounts:
+        left = as_int(acc.get("CapacityRemainPrecise") or acc.get("CapacityRemain"))
+        end_ms = as_int(acc.get("DeductionEndTime")) or as_int(acc.get("CycleEndTime"))
+        remaining += left
+        if left > 0 and end_ms > 0:
+            packs.append((end_ms, left))
+    packs.sort()
+    return {
+        "remaining": remaining,
+        "packs": len(accounts),
+        "expire_at": datetime.fromtimestamp(packs[0][0] / 1000, CST) if packs else None,
+        "expire_credits": packs[0][1] if packs else 0,
+    }
+
+
 # ---------------------------------------------------------------- 飞书
 
-def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
+def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok, credits_line="", token_line=""):
     """推送到飞书自定义机器人。返回 (ok, reason)。
 
     重试策略与业务请求、WPS 版保持一致：
@@ -313,6 +374,10 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
         "**猫猫旅行**",
         buddy_line,
     ]
+    if credits_line:
+        lines += ["", "**积分**", credits_line]
+    if token_line:
+        lines += ["", "**登录态**", token_line]
     payload = {
         "msg_type": "interactive",
         "card": {
@@ -394,14 +459,39 @@ def main():
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
+    # 积分余额与登录态：只用于展示，失败不影响签到结论
+    log("=== 积分 / 登录态 ===")
+    credits = fetch_credits(headers, endpoint)
+    credits_line, token_line = "", ""
+    if credits:
+        credits_line = "💰 剩余 %s 积分" % credits["remaining"]
+        if credits["expire_at"]:
+            credits_line += "，其中 %s 分将在 %s 到期" % (
+                credits["expire_credits"], credits["expire_at"].strftime("%Y-%m-%d %H:%M"))
+    else:
+        credits_line = "💰 余额查询失败（不影响签到）"
+    exp_at = token_expire_at(token)
+    if exp_at:
+        token_line = "🔑 登录态到 %s（剩 %d 天）" % (exp_at.strftime("%Y-%m-%d"),
+                                                max(0, (exp_at - datetime.now(CST)).days))
+        if (exp_at - datetime.now(CST)).days <= 7:
+            token_line += "，请尽快在 WorkBuddy 里重新登录并更新 Secret"
+    log("  " + credits_line)
+    if token_line:
+        log("  " + token_line)
+
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
     if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok,
+                                           credits_line, token_line)
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
         "buddy": {k: v for k, v in buddy.items() if k != "notes"},
+        "credits": ({k: (v.strftime("%Y-%m-%d %H:%M") if isinstance(v, datetime) else v)
+                     for k, v in credits.items()} if credits else None),
+        "token_expire_at": exp_at.strftime("%Y-%m-%d") if exp_at else None,
         "push": {"ok": push_ok, "reason": push_reason},
         "overall_ok": overall_ok,
     }
@@ -417,6 +507,9 @@ def main():
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
+                f.write("| 积分 | %s |\n" % credits_line)
+                if token_line:
+                    f.write("| 登录态 | %s |\n" % token_line)
                 f.write("| 飞书推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:
